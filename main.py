@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 import argparse
 import configparser
+import os
 import enum
 import sys
 import threading
@@ -97,7 +98,10 @@ def parse_args():
 def load_config_from_file(config_path):
     """从配置文件加载设置"""
     config = configparser.ConfigParser()
-    config.read(config_path, encoding="utf8")
+    if not config.read(config_path, encoding="utf8"):
+        raise FileNotFoundError(config_path)
+    if os.getenv("GITHUB_ACTIONS") and not config.has_section("common"):
+        raise ValueError("配置缺少 [common]")
     
     common_config: dict[str, Any] = {}
     tiku_config: dict[str, Any] = {}
@@ -106,6 +110,13 @@ def load_config_from_file(config_path):
     # 检查并读取common节
     if config.has_section("common"):
         common_config = dict(config.items("common"))
+        common_config["auto_video"] = config.getboolean("common", "auto_video", fallback=True)
+        for field in ("username", "password", "course_list"):
+            value = os.getenv("CHAOXING_" + field.upper())
+            if value:
+                common_config[field] = value
+            if os.getenv("GITHUB_ACTIONS") and not common_config.get(field, "").strip():
+                raise ValueError("缺少 CHAOXING_" + field.upper())
         # 处理course_list，将字符串转换为列表
         if "course_list" in common_config and common_config["course_list"]:
             common_config["course_list"] = [item.strip() for item in common_config["course_list"].split(",") if item.strip()]
@@ -129,6 +140,8 @@ def load_config_from_file(config_path):
     # 检查并读取tiku节
     if config.has_section("tiku"):
         tiku_config = dict(config.items("tiku"))
+        if os.getenv("AI_API_KEY"):
+            tiku_config["key"] = os.environ["AI_API_KEY"].strip()
         # 处理数值类型转换
         for key in ["delay", "cover_rate"]:
             if key in tiku_config:
@@ -188,6 +201,8 @@ def init_chaoxing(common_config, tiku_config):
     tiku.config_set(tiku_config)  # 载入配置
     tiku = tiku.get_tiku_from_config()  # 载入题库
     tiku.init_tiku()  # 初始化题库
+    if tiku.DISABLE and tiku_config.get("provider"):
+        raise ValueError("题库初始化失败，请检查 provider")
     
     # 获取查询延迟设置
     
@@ -201,6 +216,8 @@ def init_chaoxing(common_config, tiku_config):
             logger.info(f'正在验证大模型配置 (provider={provider})...')
             if not tiku.check_llm_connection():
                 logger.error('大模型连接检查失败')
+                if os.getenv("GITHUB_ACTIONS"):
+                    raise RuntimeError("AI 自检失败，已停止运行")
                 choice = input('大模型连接检查失败，无法准确答题，是否继续运行？(Y/n): ').strip().lower()
                 # 直接回车默认继续运行
                 if choice not in ('', 'y', 'yes'):
@@ -210,7 +227,8 @@ def init_chaoxing(common_config, tiku_config):
     query_delay = tiku_config.get("delay", 0)
     
     # 实例化超星API
-    chaoxing = Chaoxing(account=account, tiku=tiku, query_delay=query_delay)
+    chaoxing = Chaoxing(account=account, tiku=tiku, query_delay=query_delay,
+                        auto_video=common_config.get("auto_video", True))
     
     return chaoxing
 
@@ -218,6 +236,9 @@ def process_job(chaoxing: Chaoxing, course: dict, job: dict, job_info: dict, spe
     """处理单个任务点"""
     # 视频任务
     if job["type"] == "video":
+        if not chaoxing.kwargs.get("auto_video", True):
+            logger.info("auto_video=false，跳过视频任务")
+            return StudyResult.SUCCESS
         logger.trace(f"识别到视频任务, 任务章节: {course['title']} 任务ID: {job['jobid']}")
         # 超星的接口没有返回当前任务是否为Audio音频任务
         video_result = chaoxing.study_video(
@@ -348,7 +369,11 @@ class JobProcessor:
                 logger.debug("Queue worker stopped")
                 return
 
-            task.result = process_chapter(self.chaoxing, self.course, task.point, self.speed)
+            try:
+                task.result = process_chapter(self.chaoxing, self.course, task.point, self.speed)
+            except Exception:
+                logger.exception("章节处理失败")
+                task.result = ChapterResult.ERROR
 
             match task.result:
                 case ChapterResult.SUCCESS:
@@ -466,6 +491,8 @@ def process_course(chaoxing: Chaoxing, course:dict[str, Any], config: dict):
 
 
     tqdm.format_sizeof = _old_format_sizeof
+    if p.failed_tasks:
+        raise RuntimeError(f"{len(p.failed_tasks)} 个章节重试后仍失败")
 
 def filter_courses(all_course, course_list):
     """过滤要学习的课程"""

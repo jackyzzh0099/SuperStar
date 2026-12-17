@@ -361,7 +361,16 @@ class TikuFallback(Tiku):
     def _query(self, q_info:dict) -> Optional[str]:
         for provider in self.providers:
             try:
-                answer = provider._query(q_info)
+                if isinstance(provider, AI):
+                    answer = provider.query(q_info)
+                    # 回退链的通用匹配器需要选项文本或配置中的判断词。
+                    if answer and q_info["type"] in ("single", "multiple"):
+                        choices = {line[0]: line[1:].lstrip(".．、:：)） ") for line in q_info["options"].splitlines() if line}
+                        answer = "\n".join(choices[key] for key in answer)
+                    elif answer and q_info["type"] == "judgement":
+                        answer = provider.true_list[0] if answer == "true" else provider.false_list[0]
+                else:
+                    answer = provider._query(q_info)
             except Exception as e:
                 provider_id = f'{provider.name}({provider.__class__.__name__})'
                 logger.exception(f'{self.name} 查询时 {provider_id} 异常: {e}')
@@ -1001,149 +1010,100 @@ class AI(Tiku):
                 logger.debug(f"API请求间隔过短, 等待 {sleep_time} 秒")
                 time.sleep(sleep_time)
 
-    def _query(self, q_info: dict):
-        def remove_md_json_wrapper(md_str):
-            # 使用正则表达式匹配Markdown代码块并提取内容
-            pattern = r'^\s*```(?:json)?\s*(.*?)\s*```\s*$'
-            match = re.search(pattern, md_str, re.DOTALL)
-            return match.group(1).strip() if match else md_str.strip()
-
-        if self.http_proxy:
-            proxy = self.http_proxy
-            httpx_client = httpx.Client(proxy=proxy)
-            client = OpenAI(http_client=httpx_client, base_url = self.endpoint,api_key = self.key)
-        else:
-            client = OpenAI(base_url = self.endpoint,api_key = self.key)
-        # 去除选项字母，防止大模型直接输出字母而非内容
-        options_list = q_info['options'].split('\n')
-        cleaned_options = [re.sub(r"^[A-Z]\s*", "", option) for option in options_list]
-        options = "\n".join(cleaned_options)
-        # 判断题目类型
-        self._wait_for_interval()
-        self.last_request_time = time.time()
-        if q_info['type'] == "single":
-            completion = client.chat.completions.create(**self._completion_kwargs(
-                model = self.model,
-                messages=[
-                    {
-                        "role": "system",
-                        "content": "本题为单选题，你只能选择一个选项，请根据题目和选项回答问题，以json格式输出正确的选项内容，示例回答：{\"Answer\": [\"答案\"]}。除此之外不要输出任何多余的内容，也不要使用MD语法。如果你使用了互联网搜索，也请不要返回搜索的结果和参考资料"
-                    },
-                    {
-                        "role": "user",
-                        "content": f"题目：{q_info['title']}\n选项：{options}"
-                    }
-                ]
-            ))
-        elif q_info['type'] == 'multiple':
-            completion = client.chat.completions.create(**self._completion_kwargs(
-                model = self.model,
-                messages=[
-                    {
-                        "role": "system",
-                        "content": "本题为多选题，你必须选择两个或以上选项，请根据题目和选项回答问题，以json格式输出正确的选项内容，示例回答：{\"Answer\": [\"答案1\",\n\"答案2\",\n\"答案3\"]}。除此之外不要输出任何多余的内容，也不要使用MD语法。如果你使用了互联网搜索，也请不要返回搜索的结果和参考资料"
-                    },
-                    {
-                        "role": "user",
-                        "content": f"题目：{q_info['title']}\n选项：{options}"
-                    }
-                ]
-            ))
-        elif q_info['type'] == 'completion':
-            completion = client.chat.completions.create(**self._completion_kwargs(
-                model = self.model,
-                messages=[
-                    {
-                        "role": "system",
-                        "content": "本题为填空题，你必须根据语境和相关知识填入合适的内容，请根据题目回答问题，以json格式输出正确的答案，示例回答：{\"Answer\": [\"答案\"]}。除此之外不要输出任何多余的内容，也不要使用MD语法。如果你使用了互联网搜索，也请不要返回搜索的结果和参考资料"
-                    },
-                    {
-                        "role": "user",
-                        "content": f"题目：{q_info['title']}"
-                    }
-                ]
-            ))
-        elif q_info['type'] == 'judgement':
-            completion = client.chat.completions.create(**self._completion_kwargs(
-                model = self.model,
-                messages=[
-                    {
-                        "role": "system",
-                        "content": "本题为判断题，你只能回答正确或者错误，请根据题目回答问题，以json格式输出正确的答案，示例回答：{\"Answer\": [\"正确\"]}。除此之外不要输出任何多余的内容，也不要使用MD语法。如果你使用了互联网搜索，也请不要返回搜索的结果和参考资料"
-                    },
-                    {
-                        "role": "user",
-                        "content": f"题目：{q_info['title']}"
-                    }
-                ]
-            ))
-        else:
-            completion = client.chat.completions.create(**self._completion_kwargs(
-                model = self.model,
-                messages=[
-                    {
-                        "role": "system",
-                        "content": "本题为简答题，你必须根据语境和相关知识填入合适的内容，请根据题目回答问题，以json格式输出正确的答案，示例回答：{\"Answer\": [\"这是我的答案\"]}。除此之外不要输出任何多余的内容，也不要使用MD语法。如果你使用了互联网搜索，也请不要返回搜索的结果和参考资料"
-                    },
-                    {
-                        "role": "user",
-                        "content": f"题目：{q_info['title']}"
-                    }
-                ]
-            ))
-
+    def query(self, q_info):
+        # 选项顺序可能变化，不能使用仅按题干索引的缓存。
         try:
-            response = json.loads(remove_md_json_wrapper(completion.choices[0].message.content))
-            sep = "\n"
-            return sep.join(response['Answer']).strip()
-        except:
-            logger.error("无法解析大模型输出内容")
+            return self._query(q_info)
+        except Exception as exc:
+            logger.error("AI 答题失败：{} HTTP {}", type(exc).__name__, getattr(exc, "status_code", "-"))
             return None
 
-    def _init_tiku(self):
-        self.endpoint = self._conf['endpoint']
-        self.key = self._conf['key']
-        self.model = self._conf['model']
-        self.http_proxy = self._conf['http_proxy']
-        self.min_interval_seconds = int(self._conf['min_interval_seconds'])
-
-    def check_llm_connection(self) -> bool:
-        """
-        检查大模型连接是否可用
-        发送一个简单的测试请求来验证 API 配置
-        """
-        logger.info(f'正在检查 {self.name} 连接...')
-        try:
-            if self.http_proxy:
-                httpx_client = httpx.Client(proxy=self.http_proxy)
-                client = OpenAI(http_client=httpx_client, base_url=self.endpoint, api_key=self.key)
-            else:
-                client = OpenAI(base_url=self.endpoint, api_key=self.key)
-
-            # 发送一个简单的测试请求
+    def _query(self, q_info):
+        kind = q_info["type"]
+        instruction = {
+            "single": "单选题，返回一个选项字母",
+            "multiple": "多选题，每个选项字母单独一项",
+            "judgement": "判断题，返回正确或错误",
+            "completion": "填空题，按顺序每空一项",
+        }.get(kind, "简答题，返回简短答案")
+        with self._request_lock:
             self._wait_for_interval()
             self.last_request_time = time.time()
-            completion = client.chat.completions.create(**self._completion_kwargs(
-                model=self.model,
-                messages=[
-                    {
-                        'role': 'user',
-                        'content': '你好，请回答：1+1 等于几？只回答数字。'
-                    }
-                ],
-                max_tokens=64
-            ))
-            
-            if completion.choices and completion.choices[0].message.content:
-                logger.info(f'{self.name} 连接检查成功')
-                return True
-            else:
-                logger.error(f'{self.name} 连接检查失败：未收到响应')
-                return False
-                
-        except Exception as e:
-            logger.error(f'{self.name} 连接检查失败：{e}')
+        completion = self.client.chat.completions.create(**self._completion_kwargs(
+            model=self.model,
+            messages=[
+                {"role": "system", "content": instruction + '。仅输出 JSON 对象，格式为 {"Answer":["答案"]}。'},
+                {"role": "user", "content": q_info["title"] + "\n" + q_info.get("options", "")},
+            ],
+        ))
+        choice = completion.choices[0]
+        if choice.finish_reason != "stop":
+            return None
+        return self.parse_answer(q_info, choice.message.content or "")
+
+    def parse_answer(self, question, content):
+        content = re.sub(r"^\s*```(?:json)?\s*|\s*```\s*$", "", content, flags=re.I)
+        data = json.loads(content)
+        values = data.get("Answer", data.get("answer"))
+        if not isinstance(values, list):
+            values = [values]
+        if not values or any(not isinstance(v, (str, int, float)) for v in values):
+            return None
+        values = [str(v).strip() for v in values]
+        if not all(values):
+            return None
+        kind = question["type"]
+        if kind in ("single", "multiple"):
+            options = {}
+            for line in question["options"].splitlines():
+                match = re.fullmatch(r"\s*([A-Z])[.．、:：)）\s]*(.+)", line)
+                if not match or match[1] in options:
+                    return None
+                options[match[1]] = match[2].strip()
+            letters = set()
+            for value in values:
+                label = re.sub(r"[,，、\s]", "", value.upper())
+                if label in options or (kind == "multiple" and set(label) <= options.keys() and label):
+                    letters.update(label)
+                else:
+                    matches = [k for k, text in options.items() if text == value]
+                    if len(matches) != 1:
+                        return None
+                    letters.add(matches[0])
+            if len(letters) < (2 if kind == "multiple" else 1) or (kind == "single" and len(values) != 1):
+                return None
+            return "".join(sorted(letters))
+        if kind == "judgement":
+            if len(values) != 1:
+                return None
+            if values[0].lower() in self.true_list + ["true"]:
+                return "true"
+            if values[0].lower() in self.false_list + ["false"]:
+                return "false"
+            return None
+        return "\n".join(values)
+
+    def _init_tiku(self):
+        self.endpoint = self._conf["endpoint"].rstrip("/").removesuffix("/chat/completions")
+        self.key = self._conf.get("key", "")
+        self.model = self._conf["model"]
+        if not (self.endpoint and self.key and self.model):
+            raise ValueError("请配置 endpoint、model 和 AI_API_KEY")
+        self.http_proxy = self._conf.get("http_proxy")
+        self.min_interval_seconds = float(self._conf.get("min_interval_seconds", 3))
+        self._request_lock = threading.Lock()
+        self.client = OpenAI(
+            base_url=self.endpoint, api_key=self.key, timeout=60, max_retries=2,
+            http_client=httpx.Client(proxy=self.http_proxy) if self.http_proxy else None,
+        )
+
+    def check_llm_connection(self) -> bool:
+        result = self.query({"title": "1+1 等于几？", "type": "single", "options": "A. 3\nB. 2"})
+        if result != "B":
+            logger.error("AI 单选自检失败，请检查密钥、模型、额度及 JSON 格式")
             return False
+        logger.info("AI 单选自检通过")
+        return True
 
 
 class SiliconFlow(Tiku):

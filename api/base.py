@@ -911,6 +911,9 @@ class Chaoxing:
 
         # 搜题
         total_questions = len(questions["questions"])
+        if not total_questions:
+            logger.error("未解析到题目，停止填写")
+            return StudyResult.ERROR
         found_answers = 0
         for q in questions["questions"]:
             logger.debug(f"当前题目信息 -> {q}")
@@ -919,7 +922,14 @@ class Chaoxing:
             time.sleep(query_delay)
             res = self.tiku.query(q)
             answer = ""
-            if not res:
+            if isinstance(self.tiku, AI):
+                if not res:
+                    logger.error("AI 答案无效，本次不保存或提交该测验")
+                    return StudyResult.ERROR
+                answer = res
+                q[f'answerSource{q["id"]}'] = "cover"
+                found_answers += 1
+            elif not res:
                 # 随机答题
                 answer = random_answer(q["options"])
                 q[f'answerSource{q["id"]}'] = "random"

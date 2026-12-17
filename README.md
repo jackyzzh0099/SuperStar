@@ -1,6 +1,6 @@
 <p align="center">
   <a href="https://www.springing.top" target="blank">
-    <img src="images/logo.png" alt="Logo" width="156" height="156">
+   
   </a>
   <h2 align="center" style="font-weight: 600">Spring-Superstar</h2>
   <p align="center">
@@ -12,7 +12,7 @@
 
 >如果本项目对希望各位同学们给本仓库点一个免费的Star或者给小春子点一个Follow 谢谢大家！
 
-![截图](/images/star.png)
+
 
 ## 在 GitHub Actions 运行
 

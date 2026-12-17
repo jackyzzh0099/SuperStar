@@ -26,6 +26,11 @@ class CloudTest(unittest.TestCase):
         self.assertIsInstance(self.ai, AI)
         self.addCleanup(self.ai.client.close)
 
+    def test_deepseek_flash(self):
+        self.ai.endpoint = "https://api.deepseek.com"
+        self.ai.model = "deepseek-flash"
+        self.assertEqual(self.ai._completion_kwargs()["extra_body"]["thinking"]["type"], "disabled")
+
     def test_choices(self):
         q = dict(type="multiple", options="A. 10\nB. 1\nC. 2")
         for raw, expected in [('{"Answer":["2","1"]}', "BC"),

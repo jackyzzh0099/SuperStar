@@ -993,7 +993,7 @@ class AI(Tiku):
     def _is_deepseek_v4(self) -> bool:
         return (
             'api.deepseek.com' in (self.endpoint or '').lower()
-            and (self.model or '').lower().startswith('deepseek-v4')
+            and (self.model.lower() == 'deepseek-flash' or self.model.lower().startswith('deepseek-v4'))
         )
 
     def _completion_kwargs(self, **kwargs):
